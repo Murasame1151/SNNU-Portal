@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SNNU-Portal 校园网自动认证 —— v2.0
+"""SNNU-Portal 校园网自动认证 —— v2.3
 
 功能：
   1. 图形界面手动输入 账号 / 密码 / 运营商，一键连接；
@@ -27,8 +27,104 @@ import portal
 from cfgtool import as_bool, log
 
 APP_TITLE = "校园网自动认证"
-VERSION = "2.2.1"
+VERSION = "2.3"
 CREATE_NO_WINDOW = 0x08000000
+
+
+# --------------------------------------------------------------------------- #
+# 假在线外网探测状态机（独立类，方便离线单测）
+# --------------------------------------------------------------------------- #
+class ProbeGuard:
+    """管理“portal 显示在线但外网不通（假在线）”的探测、确认与退避策略。
+
+    规则：
+      * 连续失败 FAIL_THRESHOLD(2) 次才判定为假在线，避免单次抖动误断网；
+      * 第 1 次失败后按较短间隔（最多 15 秒）做二次确认；
+      * 连续重连 MAX_RECONNECTS(3) 次仍不通，停止重连并指数退避探测间隔
+        （最长 1800 秒），直到某次探测恢复正常后全部清零。
+    """
+
+    FAIL_THRESHOLD = 2
+    MAX_RECONNECTS = 3
+    CONFIRM_SEC = 15
+    MAX_BACKOFF_SEC = 1800
+
+    def __init__(self, base_interval=120, now: float = 0.0):
+        try:
+            self.base_interval = max(30, int(base_interval))
+        except (TypeError, ValueError):
+            self.base_interval = 120
+        self.interval = self.base_interval
+        self.fail_streak = 0
+        self.reconnect_count = 0
+        self.next_probe_at = now + self.interval
+
+    def set_base_interval(self, base_interval, now: float | None = None) -> None:
+        try:
+            base = max(30, int(base_interval))
+        except (TypeError, ValueError):
+            return
+        if base != self.base_interval:
+            self.base_interval = base
+            if self.reconnect_count < self.MAX_RECONNECTS:
+                self.interval = base
+                if now is not None and self.fail_streak == 0:
+                    self.next_probe_at = min(self.next_probe_at, now + base)
+
+    def reset(self, now: float, keep_reconnect_count: bool = False) -> None:
+        self.fail_streak = 0
+        if not keep_reconnect_count:
+            self.reconnect_count = 0
+            self.interval = self.base_interval
+        self.next_probe_at = now + self.interval
+
+    def is_due(self, now: float) -> bool:
+        return now >= self.next_probe_at
+
+    def record(self, ok: bool, now: float) -> tuple[str, str]:
+        """记录一次外网探测结果，返回 (action, message)。
+
+        action 取值：
+          * "ok"        正常（或从异常恢复）
+          * "retry"     首次失败，等待二次确认
+          * "reconnect" 确认假在线，应触发注销重连
+          * "backoff"   已达重连上限仍不通，退避等待
+        """
+        if ok:
+            recovered = self.fail_streak > 0 or self.reconnect_count > 0
+            self.reset(now, keep_reconnect_count=False)
+            if recovered:
+                return "ok", "外网探测恢复正常"
+            return "ok", ""
+
+        self.fail_streak += 1
+        if self.fail_streak < self.FAIL_THRESHOLD:
+            delay = min(self.CONFIRM_SEC, self.base_interval)
+            self.next_probe_at = now + delay
+            return (
+                "retry",
+                "外网探测失败（第 %d/%d 次），%d 秒后再确认一次"
+                % (self.fail_streak, self.FAIL_THRESHOLD, int(delay)),
+            )
+
+        self.fail_streak = 0
+        if self.reconnect_count < self.MAX_RECONNECTS:
+            self.reconnect_count += 1
+            self.next_probe_at = now + self.interval
+            return (
+                "reconnect",
+                "检测到「已连接但外网不可用」（连续 %d 次探测失败），重连修复（第 %d/%d 次）"
+                % (self.FAIL_THRESHOLD, self.reconnect_count, self.MAX_RECONNECTS),
+            )
+
+        self.interval = min(max(self.interval * 2, self.base_interval * 2),
+                            self.MAX_BACKOFF_SEC)
+        self.next_probe_at = now + self.interval
+        return (
+            "backoff",
+            "已重连 %d 次外网仍不可用，暂不继续重连（探测间隔退避到 %d 秒），可能是网关策略或外网故障"
+            % (self.reconnect_count, int(self.interval)),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -45,6 +141,7 @@ class NetWorker:
         self._wake = threading.Event()
         self._force_login = False
         self._force_logout = False
+        self._keep_probe_count = False        # 假在线触发的重连保留重连计数
         self._manual_off = False              # 用户手动断开：不自动重连
         self._allow_login_on_start = False    # 启动时是否自动认证
         self._daily_done = None               # 今天已执行过的定时重连日期
@@ -74,6 +171,7 @@ class NetWorker:
         with self._lock:
             self._force_login = True
             self._force_logout = logout_first
+            self._keep_probe_count = False
             self._manual_off = False          # 手动连接 -> 恢复正常自动重连
             self.cfg["want_online"] = "1"      # 记住“用户想在线”
         self._wake.set()
@@ -109,10 +207,10 @@ class NetWorker:
         self._log("已手动断开，本次不再自动重连")
         self._state("idle", "已手动断开")
 
-    def _do_login(self) -> bool:
+    def _do_login(self, force: bool = False) -> bool:
         self._state("connecting", "正在认证…")
         c = self._client()
-        ok = c.login()
+        ok = c.login(force=force)
         if ok:
             self._log("认证成功（%s）" % c.last_message)
             self._state("online", "已连接")
@@ -121,15 +219,16 @@ class NetWorker:
             self._state("offline", c.last_message or "认证失败")
         return ok
 
-    def _reconnect_now(self, reason: str):
-        """强制重新认证一次（定时任务 / 睡眠唤醒后调用）。
+    def _reconnect_now(self, reason: str, keep_probe_count: bool = False):
+        """强制重新认证一次（定时任务 / 睡眠唤醒 / 假在线修复时调用）。
 
-        先注销再登录，确保拿到的是**全新会话**——这两类场景的目的就是"重连"，
+        先注销再登录，确保拿到的是**全新会话**——这些场景的目的就是"重连"，
         复用旧会话没有意义。
         """
         with self._lock:
             self._force_login = True
             self._force_logout = True
+            self._keep_probe_count = keep_probe_count
             self._manual_off = False
             self.cfg["want_online"] = "1"
         self._log(reason)
@@ -166,6 +265,9 @@ class NetWorker:
         fail_count = 0
         last_tick = time.time()
         self._daily_done = None
+        probe_guard = ProbeGuard(
+            self.cfg.get("probe_sec", 120), now=time.time()
+        )
 
         while not self._stop.is_set():
             try:
@@ -177,9 +279,15 @@ class NetWorker:
                     cfg = dict(self.cfg)
                     force_login = self._force_login
                     force_logout = self._force_logout
+                    keep_probe_count = self._keep_probe_count
                     self._force_login = False
                     self._force_logout = False
+                    self._keep_probe_count = False
                     manual_off = self._manual_off
+
+                probe_guard.set_base_interval(
+                    cfg.get("probe_sec", 120), now=now_wall
+                )
 
                 # ---- 睡眠唤醒检测：主循环每 5 秒一轮，跳变超过阈值说明系统睡过 ----
                 if slept > 120 and as_bool(cfg.get("wake_reconnect", "1")):
@@ -207,10 +315,12 @@ class NetWorker:
                         continue
                     if force_logout:
                         self._client().logout()
-                    if self._do_login():
+                    if self._do_login(force=force_logout):
                         backoff = 5
                         fail_count = 0
-                        last_portal_check = time.time()
+                        now_ok = time.time()
+                        last_portal_check = now_ok
+                        probe_guard.reset(now_ok, keep_reconnect_count=keep_probe_count)
                     else:
                         self._wake.wait(3.0)
                         self._wake.clear()
@@ -239,7 +349,9 @@ class NetWorker:
                     if self._do_login():
                         backoff = 5
                         fail_count = 0
-                        last_portal_check = time.time()
+                        now_ok = time.time()
+                        last_portal_check = now_ok
+                        probe_guard.reset(now_ok, keep_reconnect_count=False)
                     else:
                         fail_count += 1
                         self._log("第 %d 次重连失败，%d 秒后重试" % (fail_count, backoff))
@@ -257,7 +369,22 @@ class NetWorker:
                             self._state("offline", "已掉线，正在重连…")
                             continue
 
-                    # ---- 2. 防掉线保活：只在“真的没有流量”时才补流量 ----
+                    # ---- 2. 外网探测修复“假在线”（portal 显示在线但外网不通）----
+                    if as_bool(cfg.get("probe_reconnect", "1")):
+                        if probe_guard.is_due(now):
+                            ok = self._client().probe(should_stop=self._stop_check)
+                            if self._stop_check():
+                                continue
+                            action, msg = probe_guard.record(ok, time.time())
+                            if action == "reconnect":
+                                self._reconnect_now(msg, keep_probe_count=True)
+                                continue
+                            if msg:
+                                self._log(msg)
+                    elif probe_guard.fail_streak or probe_guard.reconnect_count:
+                        probe_guard.reset(now, keep_reconnect_count=False)
+
+                    # ---- 3. 防掉线保活：只在“真的没有流量”时才补流量 ----
                     if as_bool(cfg.get("keepalive", "1")):
                         cur = portal.net_bytes()
                         if cur >= 0 and last_bytes >= 0:
@@ -631,11 +758,13 @@ class App:
 
         lv = {k: tk.StringVar(value=str(self.cfg.get(k, d)))
               for k, d in cfgtool.DEFAULTS.items()
-              if k in ("check_sec", "idle_sec", "traffic_sec", "reconnect")}
+              if k in ("check_sec", "probe_sec", "idle_sec", "traffic_sec", "reconnect")}
 
         rows = [
             ("探活周期（秒）", "check_sec",
-             "每隔多久检查一次网络是否还通，建议 45，最小 5"),
+             "每隔多久向 portal 检查一次登录状态，建议 45，最小 5"),
+            ("外网探测（秒）", "probe_sec",
+             "在线时每隔多久探测外网是否真正连通，建议 120，最小 30"),
             ("空闲阈值（秒）", "idle_sec",
              "本机连续多少秒没有流量后才补发保活流量，避免多余流量"),
             ("保活周期（秒）", "traffic_sec",
@@ -666,9 +795,15 @@ class App:
                         variable=self.var_wake).grid(row=row_wake, column=0,
                                                      columnspan=3, sticky="w", pady=(6, 0))
 
+        self.var_probe = tk.BooleanVar(
+            value=as_bool(self.cfg.get("probe_reconnect", "1")))
+        ttk.Checkbutton(f, text="外网探测失败时自动重连（修复假在线，纯内网可取消）",
+                        variable=self.var_probe).grid(row=row_wake + 1, column=0,
+                                                      columnspan=3, sticky="w", pady=(4, 0))
+
         self.var_startwin = tk.BooleanVar(value=not as_bool(self.cfg.get("silent_start", "1")))
         ttk.Checkbutton(f, text="开机自启时显示主窗口（不勾选＝静默后台运行）",
-                        variable=self.var_startwin).grid(row=row_wake + 1, column=0,
+                        variable=self.var_startwin).grid(row=row_wake + 2, column=0,
                                                          columnspan=3, sticky="w", pady=(4, 0))
 
         info = ("配置目录：%s\n"
@@ -677,7 +812,7 @@ class App:
                 % (cfgtool.data_dir(), cfgtool.secret_backend_name(),
                    cfgtool.autostart_backend_name()))
         ttk.Label(f, text=info, style="Dim.TLabel", wraplength=400,
-                  justify="left").grid(row=row_wake + 2, column=0, columnspan=3,
+                  justify="left").grid(row=row_wake + 3, column=0, columnspan=3,
                                        sticky="w", pady=(10, 0))
 
         def _bad_time(text):
@@ -693,6 +828,8 @@ class App:
                     iv = int(v.get())
                     if k == "check_sec":
                         iv = max(5, iv)
+                    elif k == "probe_sec":
+                        iv = max(30, iv)
                     elif k == "idle_sec":
                         iv = max(30, iv)
                     elif k == "traffic_sec":
@@ -713,6 +850,7 @@ class App:
                 self.var_daily.set(daily)
             self.cfg["daily_reconnect"] = daily
             self.cfg["wake_reconnect"] = "1" if self.var_wake.get() else "0"
+            self.cfg["probe_reconnect"] = "1" if self.var_probe.get() else "0"
             self.cfg["silent_start"] = "0" if self.var_startwin.get() else "1"
             cfgtool.save(self.cfg)
             self.worker.update_cfg(self.cfg)
@@ -722,7 +860,7 @@ class App:
             w.destroy()
 
         btns = ttk.Frame(f, style="Card.TFrame")
-        btns.grid(row=row_wake + 3, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        btns.grid(row=row_wake + 4, column=0, columnspan=3, sticky="e", pady=(14, 0))
         ttk.Button(btns, text="打开配置目录",
                    command=lambda: cfgtool.open_in_file_manager(
                        cfgtool.data_dir())).pack(side="left", padx=4)

@@ -93,6 +93,13 @@ class FakeSession:
 
 
 REAL = portal._SESSION
+# 回归检查：全局 _SESSION 不能写死 portal 的 Host/Origin/Referer，
+# 否则外网探测（probe）和保活（keepalive）发往外部站点时会被拒掉。
+_lower_headers = {k.lower(): v for k, v in REAL.headers.items()}
+check("全局 _SESSION 不写死 Host", "host" not in _lower_headers)
+check("全局 _SESSION 不带 portal Origin/Referer",
+      "origin" not in _lower_headers and "referer" not in _lower_headers)
+
 client = portal.PortalClient("12345678", "pw", "mobile")
 
 portal._SESSION = FakeSession(FakeResp(204))
@@ -169,6 +176,69 @@ check("should_stop 时没有发请求", s.calls == 0)
 
 portal._SESSION = FakeSession(FakeResp(200, b"ok"))
 check("keepalive 成功", client.keepalive() is True)
+
+# 回归检查：唤醒后网络未就绪（ConnectionError），即使此前 connected=True，
+# logout() / login() 也绝不能误判成“认证成功”。
+import requests as _requests
+
+
+class FailingSession:
+    def get(self, url, **kw):
+        raise _requests.ConnectionError("network down")
+
+    def post(self, url, **kw):
+        raise _requests.ConnectionError("network down")
+
+
+c_wake = portal.PortalClient("12345678", "pw", "mobile")
+c_wake.connected = True
+portal._SESSION = FailingSession()
+check("断网时 logout() 返回 False 且清除 connected",
+      c_wake.logout() is False and c_wake.connected is False)
+c_wake.connected = True
+check("断网时 login() 不沿用旧 connected=True", c_wake.login() is False)
+check("断网时 login(force=True) 返回 False", c_wake.login(force=True) is False)
+
+# --------------------------------------------------------------------------- #
+# 假在线外网探测状态机（ProbeGuard）
+# --------------------------------------------------------------------------- #
+from main import ProbeGuard     # noqa: E402
+
+pg = ProbeGuard(base_interval=120, now=1000.0)
+check("初始未到探测时间", not pg.is_due(1100.0) and pg.is_due(1120.0))
+
+# 单次失败：只做二次确认，不重连
+act1, msg1 = pg.record(False, 1120.0)
+check("第 1 次探测失败 -> retry（不重连）",
+      act1 == "retry" and "1/2" in msg1 and pg.next_probe_at == 1135.0, msg1)
+
+# 抖动恢复：清零失败计数
+act_ok, msg_ok = pg.record(True, 1135.0)
+check("二次确认成功 -> 恢复正常并清零",
+      act_ok == "ok" and "恢复正常" in msg_ok and pg.fail_streak == 0)
+
+# 连续 2 次失败 -> 触发重连（最多 3 次）
+t = 1255.0
+for idx in (1, 2, 3):
+    a1, _ = pg.record(False, t)
+    t += 15.0
+    a2, m2 = pg.record(False, t)
+    check("假在线第 %d 次触发重连" % idx,
+          a1 == "retry" and a2 == "reconnect" and pg.reconnect_count == idx, m2)
+    pg.reset(t, keep_reconnect_count=True)
+    t += 120.0
+
+# 第 4 轮仍连续失败 -> 停止重连并指数退避
+pg.record(False, t)
+t += 15.0
+act_bo, msg_bo = pg.record(False, t)
+check("超过 3 次重连上限 -> backoff",
+      act_bo == "backoff" and pg.interval == 240, msg_bo)
+
+# 后续外网恢复 -> 计数与间隔全部清零
+act_rec, _ = pg.record(True, t + 240.0)
+check("退避后恢复 -> 计数和间隔复位",
+      act_rec == "ok" and pg.reconnect_count == 0 and pg.interval == 120)
 
 # --------------------------------------------------------------------------- #
 # 网卡流量统计

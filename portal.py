@@ -26,11 +26,11 @@ CARRIERS = [
     ("校园网（不代拨）", ""),
 ]
 
-# 探活目标：国内可达、响应极小
+# 探活目标：国内可达、响应极小（优先最快、零响应体的国内节点，减少超时等待）
 PROBE_URLS = (
-    "http://www.msftconnecttest.com/connecttest.txt",
     "http://connect.rom.miui.com/generate_204",
     "http://www.baidu.com/robots.txt",
+    "http://www.msftconnecttest.com/connecttest.txt",
 )
 
 TIMEOUT = 6
@@ -48,6 +48,17 @@ _RE_LOGGED_ACCOUNT = re.compile(r"当前登录账号[^0-9A-Za-z]{0,40}([0-9A-Za-
 _RE_LOGGED_SPAN = re.compile(r"当前登录账号：\s*<span[^>]*>\s*([^<]*)</span>")
 
 
+# 仅发往校园网 portal 的请求头（不要放到全局 _SESSION 里，
+# 否则外网探测 / 保活会带上错误的 Host / Origin / Referer，被外网服务器拒掉）。
+# Host 由 requests 按目标 URL 自动生成，不手动写死。
+_PORTAL_HEADERS = {
+    "content-type": "application/x-www-form-urlencoded",
+    "origin": "http://" + PORTAL_IP,
+    "referer": LOGOFF_URL,
+    "upgrade-insecure-requests": "1",
+}
+
+
 def _session() -> requests.Session:
     s = requests.Session()
     s.trust_env = False           # 忽略系统代理，避免认证请求被代理吞掉
@@ -57,11 +68,6 @@ def _session() -> requests.Session:
         "accept-encoding": "gzip, deflate",
         "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
         "connection": "keep-alive",
-        "content-type": "application/x-www-form-urlencoded",
-        "host": PORTAL_IP,
-        "origin": "http://" + PORTAL_IP,
-        "referer": LOGOFF_URL,
-        "upgrade-insecure-requests": "1",
         "user-agent": UA,
     })
     return s
@@ -120,7 +126,7 @@ class PortalClient:
         self.connected = False
 
     # ---------------- 认证 ----------------
-    def login(self) -> bool:
+    def login(self, force: bool = False) -> bool:
         """提交认证。
 
         判定规则（在真实 portal 上反复实测确认，2026-09）：
@@ -145,12 +151,14 @@ class PortalClient:
 
         # 已经用这个账号在线就不要折腾：先问 portal 一句。
         # （每次开机都先注销再登录会在已经在线时白白断一次网。）
-        if self.portal_status():
+        # 注意：只有 portal 明确确认在线才跳过；连不上 portal 时绝不能沿用旧的
+        # self.connected=True，否则唤醒网卡未就绪时会把断网误判成“认证成功”。
+        if not force and self.portal_status(on_error=False):
             return True
 
         # 再注销，清掉 portal 里可能残留的旧会话（沿用原脚本行为）
         try:
-            _SESSION.post(LOGOFF_URL, timeout=TIMEOUT)
+            _SESSION.post(LOGOFF_URL, headers=_PORTAL_HEADERS, timeout=TIMEOUT)
         except requests.RequestException:
             pass
 
@@ -165,8 +173,8 @@ class PortalClient:
             "issave": "",
         }
         try:
-            resp = _SESSION.post(LOGIN_URL, data=data, timeout=TIMEOUT,
-                                 allow_redirects=True)
+            resp = _SESSION.post(LOGIN_URL, data=data, headers=_PORTAL_HEADERS,
+                                 timeout=TIMEOUT, allow_redirects=True)
         except requests.RequestException as e:
             self.last_message = ("无法连接认证服务器（%s）- 请确认已连上校园网"
                                  % type(e).__name__)
@@ -222,19 +230,21 @@ class PortalClient:
 
     def logout(self) -> bool:
         try:
-            _SESSION.post(LOGOFF_URL, timeout=TIMEOUT)
+            _SESSION.post(LOGOFF_URL, headers=_PORTAL_HEADERS, timeout=TIMEOUT)
             self.connected = False
             self.last_message = "已断开连接"
             return True
         except requests.RequestException as e:
+            self.connected = False
             self.last_message = "断开失败 (%s)" % type(e).__name__
             return False
 
     # ---------------- portal 状态探活 ----------------
-    def portal_status(self, should_stop=None) -> bool:
+    def portal_status(self, should_stop=None, on_error=None) -> bool:
         """向 portal 自己问一次“我现在是谁”——这是判断掉线最可靠的办法。
 
         顺便这也是极小的一次 HTTP 交互，等价于给 portal 会话续期。
+        on_error: 请求异常时的返回值；默认 None 表示沿用当前 self.connected。
         """
         if should_stop is not None and should_stop():
             return self.connected
@@ -242,8 +252,9 @@ class PortalClient:
             resp = _SESSION.get(BASE + "/userstatus.jsp", timeout=TIMEOUT,
                                 allow_redirects=True)
         except requests.RequestException:
-            # portal 都连不上，保持现状，避免误判为掉线后疯狂重连
-            return self.connected
+            # 常规轮询连不上 portal 时保持现状，避免误判为掉线后疯狂重连；
+            # 但 login() 里显式传 on_error=False，防止把断网误判成已在线。
+            return self.connected if on_error is None else bool(on_error)
         body = _text(resp)
         shown = _extract_account(body)
         ok = bool(shown) and self._account_matches(shown)

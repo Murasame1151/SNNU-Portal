@@ -6,6 +6,7 @@ __pycache__/
 
 # ---- PyInstaller ----
 build/
+dist/
 *.manifest
 
 # ---- 本工具运行时产生（不要把别人的配置和密码提交上来）----

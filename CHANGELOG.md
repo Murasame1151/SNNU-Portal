@@ -1,5 +1,27 @@
 # 更新日志
 
+## [2.3] — 2026-12-10
+
+**修复外网探测失效与唤醒误判，加入假在线自动重连。**
+
+* **修复外网探测与保活失败**：`portal.py` 全局 `_SESSION` 此前写死了
+  `Host: 202.117.144.205:8602` 及 portal 专用头（`Origin` / `Referer` /
+  `Content-Type` / `Upgrade-Insecure-Requests`），导致发往微软/小米/百度
+  的外网探测请求被拒（403 / 超时）。现改为由 `requests` 自动生成 `Host`，
+  portal 专属头仅在登录/注销 POST 时附带；并调整 `PROBE_URLS` 顺序，优先使用
+  国内 50ms 级 204 节点（`connect.rom.miui.com/generate_204`）。
+* **新增假在线外网探测自动重连**：默认关闭。在线时按周期（默认 120 秒，可在设置中调整或
+  关闭）调用 `probe()` 探测外网；首次失败后 15 秒二次确认，连续 2 次失败判定
+  “假在线”并触发强制注销重连（最多连续 3 次）；若 3 次后仍不通则停止踢线并
+  指数退避探测间隔（最高 1800 秒），外网恢复后自动清零。
+* **修复唤醒重连误判在线**：系统睡眠唤醒网卡尚未就绪时，`logout()` 失败会
+  同步清零 `connected`，`login()` 不再沿用旧在线状态，且强制重连路径跳过缓存
+  检查，避免把断网误判成“认证成功（断开失败 ConnectionError）”。
+* 配置新增 `probe_reconnect`（默认 0）、`probe_sec`（默认 120）；`logictest.py`
+  补齐 `_SESSION` 请求头、断网重连及 `ProbeGuard` 全状态机回归测试。
+
+改动文件：`portal.py`、`main.py`、`cfgtool.py`、`logictest.py`、`CHANGELOG.md`、`README.md`、`.gitignore`。
+
 ## [2.2.1] — 2026-10-30
 
 **修复两个让程序“看起来打不开”的问题。**
