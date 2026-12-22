@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SNNU-Portal 校园网自动认证 —— v2.3
+"""SNNU-Portal 校园网自动认证 —— v2.3.1
 
 功能：
   1. 图形界面手动输入 账号 / 密码 / 运营商，一键连接；
@@ -27,7 +27,7 @@ import portal
 from cfgtool import as_bool, log
 
 APP_TITLE = "校园网自动认证"
-VERSION = "2.3"
+VERSION = "2.3.1"
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -127,6 +127,53 @@ class ProbeGuard:
         )
 
 
+class PeriodicReconnect:
+    """按小时周期触发重连的计时器（独立类，方便离线单测）。
+
+    hours <= 0 表示不启用。
+    """
+
+    def __init__(self, hours=0, now: float = 0.0):
+        self.hours = self.parse_hours(hours)
+        self.last_at = now
+        self.next_at = (now + self.hours * 3600) if self.hours > 0 else None
+
+    @staticmethod
+    def parse_hours(value) -> int:
+        """解析周期重连小时数；留空、0 或非法值返回 0（不启用）。"""
+        text = str(value if value is not None else "").strip()
+        if not text:
+            return 0
+        try:
+            h = int(text)
+        except ValueError:
+            return 0
+        return h if h > 0 else 0
+
+    def set_hours(self, hours, now: float) -> None:
+        new_h = self.parse_hours(hours)
+        if new_h == self.hours:
+            return
+        old_h = self.hours
+        self.hours = new_h
+        if new_h <= 0:
+            self.next_at = None
+        elif old_h <= 0:
+            # 从不启用 -> 启用：从当前时刻开始计时，避免保存设置后立刻断网
+            self.last_at = now
+            self.next_at = now + new_h * 3600
+        else:
+            # 已启用时调整周期：按上次登录/重连时刻重新计算下次触发时间
+            self.next_at = self.last_at + new_h * 3600
+
+    def reset(self, now: float) -> None:
+        self.last_at = now
+        self.next_at = (now + self.hours * 3600) if self.hours > 0 else None
+
+    def is_due(self, now: float) -> bool:
+        return self.hours > 0 and self.next_at is not None and now >= self.next_at
+
+
 # --------------------------------------------------------------------------- #
 # 网络工作线程
 # --------------------------------------------------------------------------- #
@@ -144,7 +191,6 @@ class NetWorker:
         self._keep_probe_count = False        # 假在线触发的重连保留重连计数
         self._manual_off = False              # 用户手动断开：不自动重连
         self._allow_login_on_start = False    # 启动时是否自动认证
-        self._daily_done = None               # 今天已执行过的定时重连日期
         self.client = None
         self._thread = None
         self.status = "idle"                  # idle / connecting / online / offline
@@ -220,7 +266,7 @@ class NetWorker:
         return ok
 
     def _reconnect_now(self, reason: str, keep_probe_count: bool = False):
-        """强制重新认证一次（定时任务 / 睡眠唤醒 / 假在线修复时调用）。
+        """强制重新认证一次（周期重连 / 睡眠唤醒 / 假在线修复时调用）。
 
         先注销再登录，确保拿到的是**全新会话**——这些场景的目的就是"重连"，
         复用旧会话没有意义。
@@ -242,21 +288,6 @@ class NetWorker:
         with self._lock:
             return self._force_login
 
-    @staticmethod
-    def _parse_daily(text: str):
-        """解析 "HH:MM"；留空或格式不对返回 None（表示不启用）。"""
-        text = (text or "").strip()
-        if not text or ":" not in text:
-            return None
-        hh, _, mm = text.partition(":")
-        try:
-            h, m = int(hh), int(mm)
-        except ValueError:
-            return None
-        if 0 <= h <= 23 and 0 <= m <= 59:
-            return (h, m)
-        return None
-
     def _run(self):
         backoff = 5
         last_portal_check = 0.0
@@ -264,9 +295,11 @@ class NetWorker:
         last_bytes = portal.net_bytes()
         fail_count = 0
         last_tick = time.time()
-        self._daily_done = None
+        periodic = PeriodicReconnect(
+            self.cfg.get("reconnect_hours", "0"), now=last_tick
+        )
         probe_guard = ProbeGuard(
-            self.cfg.get("probe_sec", 120), now=time.time()
+            self.cfg.get("probe_sec", 120), now=last_tick
         )
 
         while not self._stop.is_set():
@@ -285,6 +318,9 @@ class NetWorker:
                     self._keep_probe_count = False
                     manual_off = self._manual_off
 
+                periodic.set_hours(
+                    cfg.get("reconnect_hours", "0"), now=now_wall
+                )
                 probe_guard.set_base_interval(
                     cfg.get("probe_sec", 120), now=now_wall
                 )
@@ -294,17 +330,6 @@ class NetWorker:
                     self._reconnect_now("检测到系统从睡眠中唤醒（时间跳变 %d 秒），立即重连"
                                         % int(slept))
                     continue
-
-                # ---- 定时重连（每天一次）----
-                daily = self._parse_daily(cfg.get("daily_reconnect", ""))
-                if daily is not None:
-                    today = time.strftime("%Y-%m-%d")
-                    hhmm = time.strftime("%H:%M")
-                    if hhmm == "%02d:%02d" % daily:
-                        if self._daily_done != today:
-                            self._daily_done = today
-                            self._reconnect_now("到达定时重连时间 %s，开始重连" % hhmm)
-                            continue
 
                 if force_login:
                     if not cfg.get("account"):
@@ -320,6 +345,7 @@ class NetWorker:
                         fail_count = 0
                         now_ok = time.time()
                         last_portal_check = now_ok
+                        periodic.reset(now_ok)
                         probe_guard.reset(now_ok, keep_reconnect_count=keep_probe_count)
                     else:
                         self._wake.wait(3.0)
@@ -332,7 +358,7 @@ class NetWorker:
                     continue
 
                 if manual_off:
-                    # 用户手动断开后什么都不做，等手动连接 / 定时任务 / 唤醒事件
+                    # 用户手动断开后什么都不做，等手动连接 / 唤醒事件
                     self._wake.wait(5.0)
                     self._wake.clear()
                     continue
@@ -351,6 +377,7 @@ class NetWorker:
                         fail_count = 0
                         now_ok = time.time()
                         last_portal_check = now_ok
+                        periodic.reset(now_ok)
                         probe_guard.reset(now_ok, keep_reconnect_count=False)
                     else:
                         fail_count += 1
@@ -361,6 +388,15 @@ class NetWorker:
                         continue
                 else:
                     now = time.time()
+                    # ---- 0. 按小时周期重连（先注销再重新认证，刷新会话）----
+                    if periodic.is_due(now):
+                        periodic.reset(now)
+                        self._reconnect_now(
+                            "已到达周期重连间隔（每 %d 小时），开始重连"
+                            % periodic.hours
+                        )
+                        continue
+
                     # ---- 1. 问 portal“我现在是谁”：最可靠的在线判据，顺便续会话 ----
                     if now - last_portal_check >= max(5, int(cfg.get("check_sec", 45))):
                         last_portal_check = now
@@ -370,7 +406,7 @@ class NetWorker:
                             continue
 
                     # ---- 2. 外网探测修复“假在线”（portal 显示在线但外网不通）----
-                    if as_bool(cfg.get("probe_reconnect", "1")):
+                    if as_bool(cfg.get("probe_reconnect", "0")):
                         if probe_guard.is_due(now):
                             ok = self._client().probe(should_stop=self._stop_check)
                             if self._stop_check():
@@ -776,19 +812,20 @@ class App:
             ttk.Label(f, text=tip, style="Dim.TLabel", wraplength=260,
                       justify="left").grid(row=i, column=2, sticky="w")
 
-        # ---- 定时重连 ----
-        row_daily = len(rows)
-        self.var_daily = tk.StringVar(value=str(self.cfg.get("daily_reconnect", "")))
-        ttk.Label(f, text="定时重连（HH:MM）", style="Card.TLabel").grid(
-            row=row_daily, column=0, sticky="w", pady=4)
-        ttk.Entry(f, textvariable=self.var_daily, width=8).grid(
-            row=row_daily, column=1, sticky="w", padx=8)
-        ttk.Label(f, text="每天到这个时刻重新认证一次，例如 02:00；留空则不启用",
+        # ---- 周期重连 ----
+        row_periodic = len(rows)
+        self.var_reconnect_hours = tk.StringVar(
+            value=str(self.cfg.get("reconnect_hours", "0")))
+        ttk.Label(f, text="周期重连（小时）", style="Card.TLabel").grid(
+            row=row_periodic, column=0, sticky="w", pady=4)
+        ttk.Entry(f, textvariable=self.var_reconnect_hours, width=8).grid(
+            row=row_periodic, column=1, sticky="w", padx=8)
+        ttk.Label(f, text="在线时每隔多少小时重新认证一次，例如 6 或 12；填 0 或留空不启用",
                   style="Dim.TLabel", wraplength=260,
-                  justify="left").grid(row=row_daily, column=2, sticky="w")
+                  justify="left").grid(row=row_periodic, column=2, sticky="w")
 
         # ---- 唤醒后重连 ----
-        row_wake = row_daily + 1
+        row_wake = row_periodic + 1
         self.var_wake = tk.BooleanVar(
             value=as_bool(self.cfg.get("wake_reconnect", "1")))
         ttk.Checkbutton(f, text="睡眠唤醒后立即重连",
@@ -796,7 +833,7 @@ class App:
                                                      columnspan=3, sticky="w", pady=(6, 0))
 
         self.var_probe = tk.BooleanVar(
-            value=as_bool(self.cfg.get("probe_reconnect", "1")))
+            value=as_bool(self.cfg.get("probe_reconnect", "0")))
         ttk.Checkbutton(f, text="外网探测失败时自动重连（修复假在线，纯内网可取消）",
                         variable=self.var_probe).grid(row=row_wake + 1, column=0,
                                                       columnspan=3, sticky="w", pady=(4, 0))
@@ -814,13 +851,6 @@ class App:
         ttk.Label(f, text=info, style="Dim.TLabel", wraplength=400,
                   justify="left").grid(row=row_wake + 3, column=0, columnspan=3,
                                        sticky="w", pady=(10, 0))
-
-        def _bad_time(text):
-            """返回 True 表示填了但不是合法的 HH:MM。"""
-            text = (text or "").strip()
-            if not text:
-                return False
-            return NetWorker._parse_daily(text) is None
 
         def ok():
             for k, v in lv.items():
@@ -840,15 +870,20 @@ class App:
                     v.set(str(cfgtool.DEFAULTS[k]))
                     self.cfg[k] = str(cfgtool.DEFAULTS[k])
 
-            daily = self.var_daily.get().strip()
-            if _bad_time(daily):
-                self.set_msg("定时重连时间格式不对，请填 HH:MM（例如 02:00）或留空")
-                return
-            if daily:
-                hh, mm = NetWorker._parse_daily(daily)
-                daily = "%02d:%02d" % (hh, mm)
-                self.var_daily.set(daily)
-            self.cfg["daily_reconnect"] = daily
+            raw_hours = self.var_reconnect_hours.get().strip()
+            if not raw_hours:
+                hours = 0
+            else:
+                try:
+                    hours = int(raw_hours)
+                except ValueError:
+                    self.set_msg("周期重连格式不对，请填非负整数小时（例如 6、12），填 0 或留空不启用")
+                    return
+                if hours < 0:
+                    self.set_msg("周期重连小时数不能为负数，填 0 或留空不启用")
+                    return
+            self.var_reconnect_hours.set(str(hours))
+            self.cfg["reconnect_hours"] = str(hours)
             self.cfg["wake_reconnect"] = "1" if self.var_wake.get() else "0"
             self.cfg["probe_reconnect"] = "1" if self.var_probe.get() else "0"
             self.cfg["silent_start"] = "0" if self.var_startwin.get() else "1"
@@ -856,7 +891,7 @@ class App:
             self.worker.update_cfg(self.cfg)
             if cfgtool.get_autostart():
                 cfgtool.set_autostart(True, silent=as_bool(self.cfg["silent_start"]))
-            self.set_msg("设置已保存" + ("（每天 %s 定时重连）" % daily if daily else ""))
+            self.set_msg("设置已保存" + ("（每 %d 小时周期重连）" % hours if hours > 0 else ""))
             w.destroy()
 
         btns = ttk.Frame(f, style="Card.TFrame")

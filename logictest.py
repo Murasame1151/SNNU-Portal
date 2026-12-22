@@ -54,11 +54,13 @@ cfg = cfgtool.load()
 cfg["account"] = "12345678"
 cfg["carrier"] = "unicom"
 cfg["remember"] = "1"
+cfg["reconnect_hours"] = "6"
 cfg["password"] = cfgtool.load_password()
 cfgtool.save(cfg)
 
 cfg2 = cfgtool.load()
-check("配置能正确读回", cfg2["account"] == "12345678" and cfg2["carrier"] == "unicom")
+check("配置能正确读回", cfg2["account"] == "12345678"
+      and cfg2["carrier"] == "unicom" and cfg2["reconnect_hours"] == "6")
 check("remember=1 时自动带出密码", cfg2["password"] == SECRET)
 
 cfg2["remember"] = "0"
@@ -200,9 +202,9 @@ check("断网时 login() 不沿用旧 connected=True", c_wake.login() is False)
 check("断网时 login(force=True) 返回 False", c_wake.login(force=True) is False)
 
 # --------------------------------------------------------------------------- #
-# 假在线外网探测状态机（ProbeGuard）
+# 假在线外网探测状态机（ProbeGuard）与按小时周期重连（PeriodicReconnect）
 # --------------------------------------------------------------------------- #
-from main import ProbeGuard     # noqa: E402
+from main import PeriodicReconnect, ProbeGuard     # noqa: E402
 
 pg = ProbeGuard(base_interval=120, now=1000.0)
 check("初始未到探测时间", not pg.is_due(1100.0) and pg.is_due(1120.0))
@@ -239,6 +241,38 @@ check("超过 3 次重连上限 -> backoff",
 act_rec, _ = pg.record(True, t + 240.0)
 check("退避后恢复 -> 计数和间隔复位",
       act_rec == "ok" and pg.reconnect_count == 0 and pg.interval == 120)
+
+# 按小时周期重连（PeriodicReconnect）
+check("周期重连非法/0 值均视为不启用",
+      all(PeriodicReconnect.parse_hours(v) == 0
+          for v in ("", "0", "-3", "abc", "02:00", None)))
+check("周期重连正整数解析正确",
+      PeriodicReconnect.parse_hours("6") == 6
+      and PeriodicReconnect.parse_hours(12) == 12)
+
+pr = PeriodicReconnect(hours=0, now=1000.0)
+check("周期重连关闭时永不触发", not pr.is_due(1000.0 + 999999))
+
+# 从关闭改为每 6 小时：从当前时刻重新计时，不立即断网
+pr.set_hours(6, now=5000.0)
+check("开启周期重连从当前时刻计时",
+      not pr.is_due(5000.0 + 6 * 3600 - 1) and pr.is_due(5000.0 + 6 * 3600))
+
+# 重置后顺延一个周期
+pr.reset(5000.0 + 6 * 3600)
+check("重连后周期计时重置",
+      not pr.is_due(5000.0 + 12 * 3600 - 1) and pr.is_due(5000.0 + 12 * 3600))
+
+# 已启用时调整周期：拉长顺延，缩短按上次重连时刻重算
+pr.set_hours(12, now=5000.0 + 7 * 3600)
+check("拉长周期顺延下次重连时间",
+      not pr.is_due(5000.0 + 12 * 3600) and pr.is_due(5000.0 + 18 * 3600))
+
+pr.set_hours(1, now=5000.0 + 8 * 3600)
+check("缩短周期后已超期则立即到期", pr.is_due(5000.0 + 8 * 3600))
+
+pr.set_hours(0, now=5000.0 + 8 * 3600)
+check("重新关闭周期重连后不再触发", not pr.is_due(5000.0 + 999999))
 
 # --------------------------------------------------------------------------- #
 # 网卡流量统计

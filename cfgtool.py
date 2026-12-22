@@ -36,7 +36,7 @@ DEFAULTS = {
     "probe_reconnect": "0",       # 假在线修复：外网连续探测失败时自动重连
     "probe_sec": "120",           # 外网探测周期（最小 30）
     "reconnect": "1",
-    "daily_reconnect": "",        # 每天定时重连，格式 HH:MM；留空不启用
+    "reconnect_hours": "0",       # 周期重连（小时），0 或留空不启用
     "wake_reconnect": "1",        # 睡眠唤醒后立即重连
     "want_online": "1",           # 用户是否希望在线；手动断开后置 0，重启也不再自动连
 }
